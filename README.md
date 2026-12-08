@@ -1,64 +1,53 @@
-# AutoQA
+# AutoQA (Case Catalog & Planner Prototype)
 
-Agent-run QA for Cline. A checked-in plan of small, nameable cases; a Cline
-plugin that tells the agent what it can test now and records what it finds;
-and run directories with the journal, results, screenshots and summary.
+> **Status:** Unfinished prototype. The active AutoQA product is the Slack bot on the `autoqa-slack` branch (soon to become `main`). This branch holds an earlier, partially built design for heuristic test selection and agent-driven crawling.
 
-Each case title completes the sentence "*X* is broken when …" so a developer
-can act on a failure without reading the steps. Cases declare prerequisites
-(installed, launched, signed in, …); the plugin tracks which hold on this
-host and ranks what to do next, so one long session covers many cases
-instead of a clean setup per case; the agent composes cases that fit
-together. Failures get one retest on their own at the end, which tells us
-something about flakiness and interdependence.
+## The concept (and what is actually built)
 
-The agent's job is finding facts, with as much diagnosis as helps a
-developer act on them. Fixing is a separate stage.
+The goal behind this branch is to run targeted, agent-executed QA in response to changes such as pull requests, without running every test on every change. The design has three parts:
+
+1. **Tests (`cases/`):** Small, nameable QA cases grouped by surface and theme (`cli`, `desktop`, `ide`), each with explicit steps, `expect` assertions, and a title that completes "*X* is broken when …".
+2. **Metadata (`cases/**/prerequisites.yaml`, `touches`, `scores.yaml`):** Per-case metadata describing target surfaces, platforms, build kinds (`release`, `nightly`, `dev`), prerequisite graphs (`requires`, `invalidates`), source-path prefixes (`touches`), related issues/PRs (`refs`), rough duration (`minutes`), and external priority weights (`scores.yaml`).
+3. **A planning and execution engine (not built):** A system that watches events such as PRs, merges, or staleness, computes heuristic scores in `scores.yaml` from `touches` and run history, schedules hosts, and drives end-to-end execution automatically.
+
+**What exists today:** Parts 1 and 2 are checked in as YAML catalogs plus a local prerequisite-tracking helper (`src/`, `.cline/plugins/autoqa/`, and `.cline/skills/crawl/`). Part 3 does not exist. `scores.yaml` is hand-edited, `touches` is validated by the schema but unread by any code in this repo, and no PR trigger, churn scorer, staleness scorer, or automated execution engine has been implemented. Running a crawl today requires manually invoking `/crawl` in an interactive Cline session on a host configured with `qbt`.
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `cases/prerequisites.yaml` | Surfaces, and the prerequisites every case may use, with `check`/`establish`/`teardown` text and groups such as `ready`. |
-| `cases/<dir>/prerequisites.yaml` | Prerequisites visible only to cases in that directory and below; `cases/ide/` holds GUI-only facts. |
-| `cases/<dir>/*.yaml` | Cases, grouped by theme. `cases/ide/` covers desktop, VS Code and JetBrains. |
-| `scores.yaml` | Extra weight per case from independent producers (recent churn, staleness, a developer's request). Read-only to the crawl. |
-| `.cline/skills/crawl/` | The agent's instructions as a skill (`/crawl`). |
-| `.cline/plugins/autoqa/` | The Cline plugin: `autoqa_run_start`, `autoqa_next`, `autoqa_prereq_info`, `autoqa_prereq_set`, `autoqa_case_start`, `autoqa_record`, `autoqa_note`, `autoqa_finish`. |
-| `src/` | Schema, loader with cross-checks, planner, run directory. The plugin is a thin wrapper over these. |
-| `runs/<id>/` | `run.yaml`, `results.yaml`, `journal.md`, `screenshots/`, `summary.md`. Committed after each run. |
-| `docs/targets.md` | How to name what is under test: `surface=build:version`. |
-| `docs/spec-*.md` | Specs for the plugin and for the qbt evidence tools. |
+| `cases/prerequisites.yaml` | Surfaces (`desktop`, `vscode`, `jetbrains`, `cli`) and global prerequisites with `check`/`establish`/`teardown` notes and groups such as `ready`. |
+| `cases/<dir>/prerequisites.yaml` | Directory-scoped prerequisites (for example, GUI-only prerequisites under `cases/ide/`). |
+| `cases/<dir>/*.yaml` | QA test cases grouped by theme. |
+| `scores.yaml` | Hand-maintained extra weights per case (intended output of future churn/staleness/request producers; read-only during a crawl). |
+| `src/` | Zod schemas (`schema.ts`), loader and cross-reference validator (`load.ts`, `validate.ts`), prerequisite/weight ranker (`plan.ts`), and local run-directory state machine (`run.ts`). |
+| `.cline/plugins/autoqa/` | Thin Cline plugin wrapping `src/` (`autoqa_run_start`, `autoqa_next`, `autoqa_prereq_info`, `autoqa_prereq_set`, `autoqa_case_start`, `autoqa_record`, `autoqa_note`, `autoqa_finish`). |
+| `.cline/skills/crawl/` | Agent instructions for running a manual `/crawl` session. |
+| `docs/targets.md` | Target naming convention (`surface=build:version`). |
+| `docs/spec-*.md` | Design specs for the plugin and `qbt` evidence tools. |
 
-## Run it on a host
+## How the local prototype works
+
+Within a single manual `/crawl` session on one host, the plugin tracks which prerequisites currently hold (`run.yaml`), records verdicts (`results.yaml`, `journal.md`), and ranks runnable cases by `priority` plus any hand-entered entries in `scores.yaml`. Because prerequisites persist across cases, one session can run multiple cases without resetting the host between each one; failures are eligible for one standalone retest at the end to separate flakiness from consistent failures.
+
+### Manual host run
 
 ```sh
 git clone git@github.com:cline/autoqa.git ~/qa/autoqa && cd ~/qa/autoqa
 bun install
-# qbt and the computer-use CLI as in qwanban/README.md, then from this directory:
+# With qbt and the computer-use CLI configured, start an interactive session from this directory:
 cline -i "/crawl targets: cli=release:$(cline version), vscode=release:<marketplace version>"
 ```
 
-Both the skill and the plugin are picked up from `.cline/` because the repo
-is the open workspace. For a `dev` target the agent builds Cline in a
-worktree under `~/qa/wt/<ref>`; see the `installed` prerequisite.
-
-When the run finishes, commit `runs/<id>/` on a branch and open a PR; the
-summary is the PR description.
+Both the skill and the plugin load from `.cline/` when this repository is the open workspace. For a `dev` target, the agent builds Cline in a worktree under `~/qa/wt/<ref>` (see the `installed` prerequisite).
 
 ## Develop
 
 ```sh
-bun run validate linux      # schema + cross-reference check, prints what a fresh host unlocks first
-bun run test                # Run state machine against the real plan
+bun run validate linux      # schema + cross-reference check; prints what a fresh host unlocks first
+bun run test                # Run state machine tests against the checked-in cases
 bun run typecheck
-CLINE_REPO=../cline bun run smoke   # loads the plugin through Cline's real loader (needs `bun run build:sdk` there)
+CLINE_REPO=../cline bun run smoke   # loads the plugin through Cline's loader (requires `bun run build:sdk` in ../cline)
 ```
 
-Adding a case: pick the file for its theme, give it a kebab-case id and a
-title in the "*X* is broken when …" form, list `requires` using prerequisites
-or groups visible from that directory, and number the steps with an `expect`
-line for each assertion. Prose that is needed once goes in `setup:`; when the
-same sentence recurs, promote it to a named prerequisite in the nearest
-`prerequisites.yaml`. `validate` rejects dangling ids and steps without an
-expect.
+To add a case, pick the theme file under `cases/`, give it a kebab-case `id` and a title in the "*X* is broken when …" form, list `requires` using prerequisites or groups visible from that directory, and write numbered `steps` with an `expect` line for each assertion. Put one-off setup in `setup:`; promote repeated setup to a named prerequisite in the nearest `prerequisites.yaml`. `bun run validate` rejects dangling prerequisite IDs and steps without an `expect`.
